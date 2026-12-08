@@ -3,8 +3,9 @@ use clap::Parser;
 use flate2::read::ZlibDecoder;
 use regex::Regex;
 use std::fs;
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
 /// Cross-platform CLI tool to unwrap Oracle PL/SQL 10g+ wrapped code
@@ -16,8 +17,12 @@ struct Cli {
     input: PathBuf,
 
     /// Regex pattern to match input filenames (e.g., "\\.pkw$", "\\.(plb|pkb)$")
-    #[arg(short, long)]
-    pattern: String,
+    #[arg(short, long, required_unless_present = "auto")]
+    pattern: Option<Regex>,
+
+    /// Detect wrapped PL/SQL by content. Use --pattern to limit filenames scanned
+    #[arg(long)]
+    auto: bool,
 
     /// Output directory (default: same directory as input file)
     #[arg(short, long)]
@@ -26,6 +31,10 @@ struct Cli {
     /// Preserve subfolders relative to the input directory under --output-dir
     #[arg(long)]
     preserve_structure: bool,
+
+    /// Copy the input tree, unwrapping matches and keeping all original filenames
+    #[arg(long, requires = "output_dir")]
+    copy_unmatched: bool,
 }
 
 /// Oracle 10g+ wrapped code substitution cipher table.
@@ -147,12 +156,53 @@ fn output_path(input: &Path, output_dir: Option<&Path>) -> PathBuf {
     dir.join(new_name)
 }
 
-/// Process a single file: unwrap and write output.
-fn process_file(path: &Path, output_dir: Option<&Path>) -> Result<PathBuf, String> {
-    let content = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+// Stop just after the wrapper signature so SQL*Plus preambles are excluded
+// from payload parsing. Bound each read for binary files without line breaks.
+fn seek_wrapped_header(reader: &mut impl BufRead) -> io::Result<bool> {
+    let mut line = Vec::new();
+    let mut after_magic = false;
+    let mut after_version = false;
+    loop {
+        line.clear();
+        let bytes = reader.by_ref().take(8192).read_until(b'\n', &mut line)?;
+        if bytes == 0 || line.contains(&0) {
+            return Ok(false);
+        }
+        if bytes == 8192 && !line.ends_with(b"\n") {
+            reader.skip_until(b'\n')?;
+            after_magic = false;
+            after_version = false;
+            continue;
+        }
+        let field = line.trim_ascii();
+        if after_version && field.eq_ignore_ascii_case(b"abcd") {
+            return Ok(true);
+        }
+        after_version = after_magic && !field.is_empty() && field.iter().all(u8::is_ascii_hexdigit);
+        after_magic = field.eq_ignore_ascii_case(b"a000000");
+    }
+}
 
-    let unwrapped = unwrap_content(&content)?;
+fn read_unwrapped(path: &Path, auto: bool) -> Result<Option<String>, String> {
+    let read_error = |e| format!("Failed to read {}: {e}", path.display());
+    let mut reader = BufReader::new(fs::File::open(path).map_err(read_error)?);
+    if auto && !seek_wrapped_header(&mut reader).map_err(read_error)? {
+        return Ok(None);
+    }
+    let mut content = String::new();
+    reader.read_to_string(&mut content).map_err(read_error)?;
+    unwrap_content(&content).map(Some)
+}
+
+/// Process a single file: unwrap and write output.
+fn process_file(
+    path: &Path,
+    output_dir: Option<&Path>,
+    auto: bool,
+) -> Result<Option<PathBuf>, String> {
+    let Some(unwrapped) = read_unwrapped(path, auto)? else {
+        return Ok(None);
+    };
     let out = output_path(path, output_dir);
 
     if let Some(parent) = out.parent() {
@@ -163,17 +213,102 @@ fn process_file(path: &Path, output_dir: Option<&Path>) -> Result<PathBuf, Strin
     fs::write(&out, &unwrapped)
         .map_err(|e| format!("Failed to write {}: {}", out.display(), e))?;
 
-    Ok(out)
+    Ok(Some(out))
+}
+
+enum TreeFile {
+    Unwrapped,
+    Copied,
+    CopiedAfterError(String),
+}
+
+fn copy_tree_file(src: &Path, dst: &Path, matched: bool, auto: bool) -> io::Result<TreeFile> {
+    let mut temp = NamedTempFile::new_in(dst.parent().expect("file has a parent"))?;
+    let mut outcome = TreeFile::Copied;
+    if matched {
+        match read_unwrapped(src, auto) {
+            Ok(Some(sql)) => {
+                temp.write_all(sql.as_bytes())?;
+                temp.as_file()
+                    .set_permissions(fs::metadata(src)?.permissions())?;
+                temp.persist(dst)?;
+                return Ok(TreeFile::Unwrapped);
+            }
+            Ok(None) => {}
+            Err(e) => outcome = TreeFile::CopiedAfterError(e),
+        }
+    }
+    fs::copy(src, temp.path())?;
+    temp.persist(dst)?;
+    Ok(outcome)
+}
+
+fn copy_tree(input: &Path, output: &Path, pattern: Option<&Regex>, auto: bool) -> io::Result<()> {
+    let input = input.canonicalize()?;
+    if !input.is_dir() {
+        return Err(io::Error::other(
+            "--copy-unmatched requires an input directory",
+        ));
+    }
+    fs::create_dir_all(output)?;
+    let output = output.canonicalize()?;
+    if input.starts_with(&output) {
+        return Err(io::Error::other(
+            "the output directory must be separate from the input directory and its ancestors",
+        ));
+    }
+
+    let mut unwrapped = 0;
+    let mut copied = 0;
+    let mut errors = 0;
+    let mut entries = WalkDir::new(&input).min_depth(1).into_iter();
+    while let Some(entry) = entries.next() {
+        let entry = entry?;
+        let src = entry.path();
+        if src == output {
+            entries.skip_current_dir();
+            continue;
+        }
+        let dst = output.join(src.strip_prefix(&input).expect("entry is under input"));
+        if entry.file_type().is_dir() {
+            // Validate each parent before writing its children on a rerun.
+            match fs::create_dir(&dst) {
+                Ok(()) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        && fs::symlink_metadata(&dst)?.is_dir() => {}
+                Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", dst.display()))),
+            }
+        } else if entry.file_type().is_file() {
+            let matched = pattern.is_none_or(|p| p.is_match(&entry.file_name().to_string_lossy()));
+            match copy_tree_file(src, &dst, matched, auto) {
+                Ok(TreeFile::CopiedAfterError(e)) => {
+                    eprintln!("✗ {}: {e} (copied original)", src.display());
+                    copied += 1;
+                    errors += 1;
+                }
+                Ok(TreeFile::Unwrapped) => unwrapped += 1,
+                Ok(TreeFile::Copied) => copied += 1,
+                Err(e) => {
+                    eprintln!("✗ {} → {}: {e}", src.display(), dst.display());
+                    errors += 1;
+                }
+            }
+        }
+    }
+    println!("Done: {unwrapped} file(s) unwrapped, {copied} copied, {errors} error(s)");
+    if errors > 0 {
+        return Err(io::Error::other(
+            "one or more files could not be processed as requested",
+        ));
+    }
+    Ok(())
 }
 
 fn main() {
     let cli = Cli::parse();
 
-    // Compile the user-provided regex pattern
-    let pattern = Regex::new(&cli.pattern).unwrap_or_else(|e| {
-        eprintln!("Error: Invalid regex pattern '{}': {}", cli.pattern, e);
-        std::process::exit(1);
-    });
+    let pattern = cli.pattern.as_ref();
 
     let input = &cli.input;
     let output_dir = cli.output_dir.as_deref();
@@ -183,22 +318,32 @@ fn main() {
         std::process::exit(1);
     }
 
+    if cli.copy_unmatched {
+        let output = output_dir.expect("clap requires --output-dir with --copy-unmatched");
+        if let Err(e) = copy_tree(input, output, pattern, cli.auto) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let mut success_count = 0u32;
     let mut error_count = 0u32;
 
     if input.is_file() {
         // Single file mode
         let filename = input.file_name().unwrap_or_default().to_string_lossy();
-        if !pattern.is_match(&filename) {
+        if let Some(p) = pattern.filter(|p| !p.is_match(&filename)) {
             eprintln!(
                 "Warning: File '{}' does not match pattern '{}'",
-                filename, cli.pattern
+                filename, p
             );
             std::process::exit(1);
         }
 
-        match process_file(input, output_dir) {
-            Ok(out) => {
+        match process_file(input, output_dir, cli.auto) {
+            Ok(None) => println!("Skipped {} (no wrapped header found)", input.display()),
+            Ok(Some(out)) => {
                 println!("✓ {} → {}", input.display(), out.display());
                 success_count += 1;
             }
@@ -229,7 +374,7 @@ fn main() {
             let path = entry.path();
             let filename = path.file_name().unwrap_or_default().to_string_lossy();
 
-            if !pattern.is_match(&filename) {
+            if pattern.is_some_and(|p| !p.is_match(&filename)) {
                 continue;
             }
 
@@ -237,8 +382,9 @@ fn main() {
                 let relative = path.strip_prefix(input).expect("entry is under input");
                 root.join(relative.parent().expect("file has a relative parent"))
             });
-            match process_file(path, mirrored_dir.as_deref().or(output_dir)) {
-                Ok(out) => {
+            match process_file(path, mirrored_dir.as_deref().or(output_dir), cli.auto) {
+                Ok(None) => continue,
+                Ok(Some(out)) => {
                     println!("✓ {} → {}", path.display(), out.display());
                     success_count += 1;
                 }

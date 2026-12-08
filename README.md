@@ -35,6 +35,12 @@ unwrap -i ./my_wrapped_files -p '\.(pkw|plb|pks)$' -o ./output
 
 # Keep subfolders when writing to the output directory
 unwrap -i ./my_wrapped_files -p '\.plb$' -o ./output --preserve-structure
+
+# Copy the project tree and unwrap matching files under their original names
+unwrap -i ./my_wrapped_files -p '\.plb$' -o ./output --copy-unmatched
+
+# Detect wrapped files by content and copy the entire tree under its original names
+unwrap -i ./my_wrapped_files --auto --copy-unmatched -o ./output
 ```
 
 ### Options
@@ -42,11 +48,18 @@ unwrap -i ./my_wrapped_files -p '\.plb$' -o ./output --preserve-structure
 | Option | Short | Description |
 |---|---|---|
 | `--input <PATH>` | `-i` | Input file or directory path (required) |
-| `--pattern <REGEX>` | `-p` | Regex to match filenames (required) |
+| `--pattern <REGEX>` | `-p` | Regex to match filenames (optional with `--auto`) |
+| `--auto` | | Detect the Oracle 10g+ wrapper header in each file. Add `-p` to scan only matching filenames. |
 | `--output-dir <DIR>` | `-o` | Output directory (default: same as input file) |
 | `--preserve-structure` | | Mirror subfolders under the output directory, relative to the input directory |
+| `--copy-unmatched` | | Copy the input directory tree, unwrap matches, and keep original filenames. Requires `-o`. |
 | `--help` | `-h` | Print help |
 | `--version` | `-V` | Print version |
+
+`--auto` works with a single file or a directory. It skips plain SQL and other
+files, even if they have a PL/SQL extension. Combine it with `--copy-unmatched`
+to include those files in the output. A detected wrapper with an unreadable
+payload is reported as an error.
 
 ### Output naming
 
@@ -56,9 +69,15 @@ For example:
 - `my_package.pkb` → `my_package_unwrapped.pkb`
 - `utils.plb` → `utils_unwrapped.plb`
 
-With `-o ./output --preserve-structure`, the last command above writes
+With `-o ./output --preserve-structure`, the tool writes
 `my_wrapped_files/hr/packages/payroll.plb` to `output/hr/packages/payroll_unwrapped.plb`.
 With `-o ./output` alone, it writes `output/payroll_unwrapped.plb`.
+
+With `--copy-unmatched`, the unwrapped file is `output/hr/packages/payroll.plb`.
+Unmatched files are copied byte for byte, including binary files and dotfiles.
+This mode preserves subfolders automatically, including empty directories, and skips
+symbolic links. If a matching file fails to unwrap, the tool copies the original
+bytes, reports the filename, and exits with an error.
 
 ## How it works
 
