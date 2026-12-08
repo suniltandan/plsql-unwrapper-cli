@@ -32,6 +32,9 @@ unwrap -i ./package.plb -p '\.plb$'
 
 # Unwrap to a specific output directory
 unwrap -i ./my_wrapped_files -p '\.(pkw|plb|pks)$' -o ./output
+
+# Keep subfolders when writing to the output directory
+unwrap -i ./my_wrapped_files -p '\.plb$' -o ./output --preserve-structure
 ```
 
 ### Options
@@ -41,6 +44,7 @@ unwrap -i ./my_wrapped_files -p '\.(pkw|plb|pks)$' -o ./output
 | `--input <PATH>` | `-i` | Input file or directory path (required) |
 | `--pattern <REGEX>` | `-p` | Regex to match filenames (required) |
 | `--output-dir <DIR>` | `-o` | Output directory (default: same as input file) |
+| `--preserve-structure` | | Mirror subfolders under the output directory, relative to the input directory |
 | `--help` | `-h` | Print help |
 | `--version` | `-V` | Print version |
 
@@ -51,6 +55,10 @@ unwrap -i ./my_wrapped_files -p '\.(pkw|plb|pks)$' -o ./output
 For example:
 - `my_package.pkb` → `my_package_unwrapped.pkb`
 - `utils.plb` → `utils_unwrapped.plb`
+
+With `-o ./output --preserve-structure`, the last command above writes
+`my_wrapped_files/hr/packages/payroll.plb` to `output/hr/packages/payroll_unwrapped.plb`.
+With `-o ./output` alone, it writes `output/payroll_unwrapped.plb`.
 
 ## How it works
 

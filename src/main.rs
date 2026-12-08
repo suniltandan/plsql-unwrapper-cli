@@ -22,6 +22,10 @@ struct Cli {
     /// Output directory (default: same directory as input file)
     #[arg(short, long)]
     output_dir: Option<PathBuf>,
+
+    /// Preserve subfolders relative to the input directory under --output-dir
+    #[arg(long)]
+    preserve_structure: bool,
 }
 
 /// Oracle 10g+ wrapped code substitution cipher table.
@@ -205,7 +209,19 @@ fn main() {
         }
     } else if input.is_dir() {
         // Directory mode - walk recursively
-        for entry in WalkDir::new(input).into_iter().filter_map(|e| e.ok()) {
+        let mirror_root = output_dir.filter(|_| cli.preserve_structure);
+        let entries = WalkDir::new(input).into_iter().filter_entry(|entry| {
+            // An output folder inside the input tree can appear during this walk.
+            let Some(root) = mirror_root else { return true };
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
+                return true;
+            }
+            match (entry.path().canonicalize(), root.canonicalize()) {
+                (Ok(dir), Ok(output)) => dir != output,
+                _ => true,
+            }
+        });
+        for entry in entries.filter_map(|e| e.ok()) {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -217,7 +233,11 @@ fn main() {
                 continue;
             }
 
-            match process_file(path, output_dir) {
+            let mirrored_dir = mirror_root.map(|root| {
+                let relative = path.strip_prefix(input).expect("entry is under input");
+                root.join(relative.parent().expect("file has a relative parent"))
+            });
+            match process_file(path, mirrored_dir.as_deref().or(output_dir)) {
                 Ok(out) => {
                     println!("✓ {} → {}", path.display(), out.display());
                     success_count += 1;
